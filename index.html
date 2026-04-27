@@ -1,0 +1,833 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { initializeApp, getApps, getApp } from 'firebase/app';
+import { 
+  getFirestore, collection, doc, onSnapshot, setDoc, updateDoc, 
+  deleteDoc, addDoc, getDocs, query, where, writeBatch
+} from 'firebase/firestore';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { 
+  Plane, MapPin, Hotel, Utensils, ShoppingBag, Plus, 
+  Edit2, Trash2, Check, X, Camera, Wallet, ListChecks, 
+  Info, Train, Settings, MessageCircle, Coffee, Ticket,
+  FileText, Languages, Volume2, Loader2, Globe, Pause, Play, Clock,
+  Download, Upload, ShieldCheck
+} from 'lucide-react';
+
+// --- Firebase Initialization ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' 
+  ? JSON.parse(__firebase_config) 
+  : { apiKey: "" };
+
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'shared-trip-001';
+
+const initialTripId = localStorage.getItem('current_trip_id') || 'default-trip';
+const apiKey = ""; 
+
+const THEME = {
+  bg: 'bg-[#F2EFE6]',
+  card: 'bg-[#FCFAF5]',
+  primaryText: 'text-[#2D3A27]',
+  accent: 'bg-[#2D3A27]',
+  border: 'border-[#E5E0D3]',
+  textMuted: 'text-[#8C8573]',
+  accentText: 'text-[#4A5D43]',
+  successText: 'text-[#6B8E6B]',
+  calcGray: 'bg-[#F1F1F1] border-[#E0E0E0]'
+};
+
+const CATEGORIES = {
+  food: { icon: Utensils, label: 'Food' },
+  transport: { icon: Train, label: 'Transport' },
+  sightseeing: { icon: Camera, label: 'Sightseeing' },
+  shopping: { icon: ShoppingBag, label: 'Shopping' },
+  cafe: { icon: Coffee, label: 'Cafe' },
+  activity: { icon: Ticket, label: 'Activity' },
+  other: { icon: MapPin, label: 'Other' }
+};
+
+const STATIC_FALLBACK_RATES = {
+  JPY: 0.21, USD: 32.5, EUR: 34.8, KRW: 0.024,
+  GBP: 41.2, CAD: 23.8, NZD: 19.5, PHP: 0.57,
+  THB: 0.89, CNY: 4.52, HKD: 4.15
+};
+
+const DEFAULT_SETTINGS = {
+  startDate: new Date().toISOString().split('T')[0], 
+  endDate: new Date().toISOString().split('T')[0],
+  location: 'New Trip',
+  currency: 'JPY'
+};
+
+const EditableInput = ({ value, onSave, className, placeholder }) => {
+  const [localValue, setLocalValue] = useState(value);
+  useEffect(() => { setLocalValue(value); }, [value]);
+  const handleBlur = () => { if (localValue !== value) onSave(localValue); };
+  const handleKeyDown = (e) => { if (e.key === 'Enter') { e.target.blur(); } };
+  return (
+    <input
+      value={localValue}
+      onChange={(e) => setLocalValue(e.target.value)}
+      onBlur={handleBlur}
+      onKeyDown={handleKeyDown}
+      className={className}
+      placeholder={placeholder}
+    />
+  );
+};
+
+const App = () => {
+  const [activeTab, setActiveTab] = useState('itinerary');
+  const [user, setUser] = useState(null);
+  const [currentTripId, setCurrentTripId] = useState(initialTripId);
+  const [tripHistory, setTripHistory] = useState(() => {
+    const saved = localStorage.getItem('trip_id_history');
+    return saved ? JSON.parse(saved) : [initialTripId];
+  });
+  
+  const [itinerary, setItinerary] = useState([]);
+  const [accommodations, setAccommodations] = useState([]);
+  const [arrivalTips, setArrivalTips] = useState([]);
+  const [checkItems, setCheckItems] = useState([]);
+  const [flights, setFlights] = useState([]);
+  const [notes, setNotes] = useState([]);
+  const [transHistory, setTransHistory] = useState([]);
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [exchangeRates, setExchangeRates] = useState(() => {
+    const cached = localStorage.getItem('last_known_rates');
+    return cached ? JSON.parse(cached) : STATIC_FALLBACK_RATES;
+  });
+
+  const [calcDisplay, setCalcDisplay] = useState("0");
+  const [prevValue, setPrevValue] = useState(null);
+  const [operator, setOperator] = useState(null);
+  const [isNewNumber, setIsNewNumber] = useState(true);
+  const [isModalOpen, setIsModalOpen] = useState(null);
+  const [selectedDay, setSelectedDay] = useState(1);
+  const [editingItem, setEditingItem] = useState(null);
+  const [isFetchingFlight, setIsFetchingFlight] = useState(false);
+  const [isTranslating, setIsTranslating] = useState(false);
+  const [isPlayingId, setIsPlayingId] = useState(null);
+  const [transInput, setTransInput] = useState('');
+  const [targetLang, setTargetLang] = useState('JAPANESE'); 
+  const [isBackingUp, setIsBackingUp] = useState(false);
+  
+  const audioInstance = useRef(null);
+  const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    const fetchRates = async () => {
+      try {
+        const response = await fetch('https://open.er-api.com/v6/latest/TWD');
+        const data = await response.json();
+        if (data && data.rates) {
+          const newRates = {};
+          Object.keys(STATIC_FALLBACK_RATES).forEach(code => {
+            if (data.rates[code]) newRates[code] = parseFloat((1 / data.rates[code]).toFixed(4));
+            else newRates[code] = exchangeRates[code] || STATIC_FALLBACK_RATES[code];
+          });
+          setExchangeRates(newRates);
+          localStorage.setItem('last_known_rates', JSON.stringify(newRates));
+        }
+      } catch (err) { console.error(err); }
+    };
+    fetchRates();
+  }, []);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) { console.error("Auth Error:", err); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => setUser(u));
+    return () => unsubscribe();
+  }, []);
+
+  const getCol = (colName) => collection(db, 'artifacts', appId, 'public', 'data', colName);
+  const getDocRef = (colName, docId) => doc(db, 'artifacts', appId, 'public', 'data', colName, docId);
+
+  useEffect(() => {
+    if (!user || !currentTripId) return;
+    const unsubs = [
+      onSnapshot(getCol('itinerary'), (s) => {
+        const items = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(item => item.tripId === currentTripId);
+        setItinerary(items.sort((a,b) => (a.order || 0) - (b.order || 0)));
+      }, (e) => console.error(e)),
+      onSnapshot(getCol('accommodations'), (s) => {
+        const items = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(item => item.tripId === currentTripId);
+        setAccommodations(items);
+      }, (e) => console.error(e)),
+      onSnapshot(getCol('arrivalTips'), (s) => {
+        const items = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(item => item.tripId === currentTripId);
+        setArrivalTips(items);
+      }, (e) => console.error(e)),
+      onSnapshot(getCol('checklist'), (s) => {
+        const items = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(item => item.tripId === currentTripId);
+        setCheckItems(items);
+      }, (e) => console.error(e)),
+      onSnapshot(getCol('flights'), (s) => {
+        const items = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(item => item.tripId === currentTripId);
+        setFlights(items.sort((a,b) => (a.createdAt || 0) - (b.createdAt || 0)));
+      }, (e) => console.error(e)),
+      onSnapshot(getCol('notes'), (s) => {
+        const items = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(item => item.tripId === currentTripId);
+        setNotes(items);
+      }, (e) => console.error(e)),
+      onSnapshot(getCol('translation_history'), (s) => {
+        const items = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(item => item.tripId === currentTripId);
+        setTransHistory(items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).slice(0, 10));
+      }, (e) => console.error(e)),
+      onSnapshot(getDocRef('config', `settings_${currentTripId}`), (d) => {
+        if (d.exists()) setSettings(d.data());
+        else setDoc(getDocRef('config', `settings_${currentTripId}`), { ...DEFAULT_SETTINGS, tripId: currentTripId });
+      }, (e) => console.error(e))
+    ];
+    return () => unsubs.forEach(u => u());
+  }, [user, currentTripId]);
+
+  // --- Backup Functions ---
+  const exportBackup = async () => {
+    setIsBackingUp(true);
+    try {
+      const backupData = {
+        tripId: currentTripId,
+        exportDate: new Date().toISOString(),
+        settings,
+        itinerary,
+        accommodations,
+        arrivalTips,
+        checkItems,
+        flights,
+        notes
+      };
+      const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `TripBackup_${currentTripId}_${new Date().toISOString().split('T')[0]}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) { console.error("Backup failed", err); }
+    finally { setIsBackingUp(false); }
+  };
+
+  const importBackup = async (event) => {
+    const file = event.target.files[0];
+    if (!file || !user) return;
+    const reader = new FileReader();
+    reader.onload = async (e) => {
+      try {
+        const data = JSON.parse(e.target.result);
+        if (!data.tripId) throw new Error("Invalid backup format");
+        
+        // Restore settings
+        await setDoc(getDocRef('config', `settings_${currentTripId}`), { ...data.settings, tripId: currentTripId });
+        
+        // Restore collections (Delete existing and add new)
+        const collections = ['itinerary', 'accommodations', 'arrivalTips', 'checklist', 'flights', 'notes'];
+        for (const colName of collections) {
+          const snapshot = await getDocs(getCol(colName));
+          const deletePromises = snapshot.docs
+            .filter(d => d.data().tripId === currentTripId)
+            .map(d => deleteDoc(d.ref));
+          await Promise.all(deletePromises);
+
+          const items = data[colName === 'checklist' ? 'checkItems' : colName] || [];
+          const addPromises = items.map(item => {
+            const { id, ...cleanItem } = item;
+            return addDoc(getCol(colName), { ...cleanItem, tripId: currentTripId });
+          });
+          await Promise.all(addPromises);
+        }
+        setIsModalOpen(null);
+      } catch (err) { console.error("Import failed", err); }
+    };
+    reader.readAsText(file);
+  };
+
+  const switchTrip = (newId) => {
+    if (!newId || !newId.trim()) return;
+    const cleanId = newId.trim();
+    const newHistory = [cleanId, ...tripHistory.filter(h => h !== cleanId)].slice(0, 5);
+    setTripHistory(newHistory);
+    localStorage.setItem('trip_id_history', JSON.stringify(newHistory));
+    localStorage.setItem('current_trip_id', cleanId);
+    setCurrentTripId(cleanId);
+    setIsModalOpen(null);
+  };
+
+  const removeHistory = (idToRemove) => {
+    const newHistory = tripHistory.filter(h => h !== idToRemove);
+    setTripHistory(newHistory);
+    localStorage.setItem('trip_id_history', JSON.stringify(newHistory));
+  };
+
+  const fetchFlightInfo = async (flightNo, date) => {
+    if (!user || !currentTripId) return;
+    setIsFetchingFlight(true);
+    try {
+      const prompt = `Search for flight ${flightNo} on ${date}. Return JSON ONLY: {"airline": "Airline Name", "no": "${flightNo}", "date": "${date}", "depCode": "3-letter-code", "arrCode": "3-letter-code", "depTime": "HH:mm", "arrTime": "HH:mm", "depTerminal": "T1", "arrTerminal": "T2", "arrDate": "${date}"}.`;
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], tools: [{ "google_search": {} }], generationConfig: { responseMimeType: "application/json" } })
+      });
+      const data = await response.json();
+      const res = JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text);
+      await addDoc(getCol('flights'), { ...res, tripId: currentTripId, createdAt: Date.now() });
+      setIsModalOpen(null);
+    } catch (err) { console.error(err); } finally { setIsFetchingFlight(false); }
+  };
+
+  const handleTranslate = async () => {
+    if (!transInput.trim() || isTranslating || !user) return;
+    setIsTranslating(true);
+    try {
+      const prompt = `Translate to ${targetLang}: "${transInput}". Provide ONLY the translation.`;
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+      });
+      const data = await response.json();
+      const translatedText = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "Translation failed";
+      await addDoc(getCol('translation_history'), { tripId: currentTripId, original: transInput, translated: translatedText, lang: targetLang, createdAt: Date.now() });
+      setTransInput('');
+    } catch (err) { console.error(err); } finally { setIsTranslating(false); }
+  };
+
+  const playTTS = async (text, lang, itemId) => {
+    if (isPlayingId === itemId) { stopTTS(); return; }
+    stopTTS(); setIsPlayingId(itemId);
+    try {
+      const voiceName = lang === 'JAPANESE' ? 'Kore' : 'Zephyr';
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: text }] }], generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceName } } } }, model: "gemini-2.5-flash-preview-tts" })
+      });
+      const result = await response.json();
+      const pcmBase64 = result.candidates[0].content.parts[0].inlineData.data;
+      const wavBlob = pcmToWav(pcmBase64, 24000);
+      const audio = new Audio(URL.createObjectURL(wavBlob));
+      audioInstance.current = audio;
+      audio.onended = () => setIsPlayingId(null);
+      audio.play();
+    } catch (error) { console.error(error); setIsPlayingId(null); }
+  };
+
+  const stopTTS = () => {
+    if (audioInstance.current) { audioInstance.current.pause(); audioInstance.current.currentTime = 0; setIsPlayingId(null); }
+  };
+
+  const pcmToWav = (base64, sampleRate) => {
+    const binaryString = window.atob(base64); const len = binaryString.length; const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = binaryString.charCodeAt(i);
+    const buffer = new ArrayBuffer(44 + len); const view = new DataView(buffer);
+    const writeString = (offset, string) => { for (let i = 0; i < string.length; i++) view.setUint8(offset + i, string.charCodeAt(i)); };
+    writeString(0, 'RIFF'); view.setUint32(4, 32 + len, true); writeString(8, 'WAVE'); writeString(12, 'fmt ');
+    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true); view.setUint16(34, 16, true); writeString(36, 'data'); view.setUint32(40, len, true);
+    for (let i = 0; i < len; i++) view.setUint8(44 + i, bytes[i]);
+    return new Blob([buffer], { type: 'audio/wav' });
+  };
+
+  const handleCalc = (val) => {
+    if (val === 'c') { setCalcDisplay("0"); setPrevValue(null); setOperator(null); setIsNewNumber(true); }
+    else if (val === '←') { setCalcDisplay(p => p.length > 1 ? p.slice(0, -1) : "0"); }
+    else if (['+', '-', 'X', '÷', '%'].includes(val)) { const internalOp = val === 'X' ? '*' : val === '÷' ? '/' : val; setOperator(internalOp); setPrevValue(calcDisplay); setIsNewNumber(true); }
+    else if (val === '=') {
+      if (operator && prevValue !== null) {
+        const num1 = parseFloat(prevValue), num2 = parseFloat(calcDisplay);
+        let res = 0;
+        if (operator === '+') res = num1 + num2; if (operator === '-') res = num1 - num2;
+        if (operator === '*') res = num1 * num2; if (operator === '/' ) res = num2 !== 0 ? num1 / num2 : 0;
+        if (operator === '%') res = num1 * (num2 / 100);
+        setCalcDisplay(String(Number(res.toFixed(6)))); setPrevValue(null); setOperator(null); setIsNewNumber(true);
+      }
+    } else { setCalcDisplay(p => (isNewNumber || p === "0") ? (val === '00' ? "0" : String(val)) : p + val); setIsNewNumber(false); }
+  };
+
+  const totalDays = useMemo(() => {
+    const s = new Date(settings.startDate), e = new Date(settings.endDate);
+    if (isNaN(s.getTime()) || isNaN(e.getTime())) return 1;
+    return Math.max(1, Math.ceil((e - s) / (1000 * 60 * 60 * 24)) + 1);
+  }, [settings.startDate, settings.endDate]);
+
+  const getDateShort = (n) => {
+    const d = new Date(settings.startDate);
+    if (isNaN(d.getTime())) return "";
+    d.setDate(d.getDate() + (n - 1));
+    return `${d.getMonth() + 1}/${d.getDate()}`;
+  };
+
+  const getDayDiffText = (d1, d2) => {
+    if (!d1 || !d2) return "";
+    const date1 = new Date(d1); const date2 = new Date(d2);
+    const diff = Math.floor((date2 - date1) / (1000 * 60 * 60 * 24));
+    return diff > 0 ? ` (+${diff})` : "";
+  };
+
+  return (
+    <div className={`min-h-screen ${THEME.bg} text-gray-800 font-sans pb-24`}>
+      <header className="px-6 pt-12 pb-6 flex justify-between items-end">
+        <div>
+          <p className="text-[10px] font-bold text-gray-400 mb-1 tracking-tight uppercase">
+            {settings.location} | {settings.startDate} — {settings.endDate}
+          </p>
+          <h1 className={`text-4xl font-serif ${THEME.primaryText} tracking-tight uppercase`}>{activeTab}</h1>
+          <button onClick={() => setIsModalOpen('switch-trip')} className="text-[10px] font-bold text-gray-400 mt-1 flex items-center hover:text-gray-600">
+            <Globe className="w-3 h-3 mr-1" /> TRIP ID: {currentTripId} <Edit2 className="w-2 h-2 ml-1" />
+          </button>
+        </div>
+        <button onClick={() => setIsModalOpen('trip-settings')} className="p-2"><Settings className="w-5 h-5 opacity-60" /></button>
+      </header>
+
+      <main className="px-6">
+        {!user && <div className="flex flex-col items-center justify-center py-20 opacity-40"><Loader2 className="animate-spin mb-2" /><p className="text-xs font-bold uppercase tracking-widest">Initializing...</p></div>}
+        
+        {user && activeTab === 'itinerary' && (
+          <div className="space-y-6">
+            <div className="flex space-x-3 overflow-x-auto pb-2 scrollbar-hide">
+              {Array.from({ length: totalDays }).map((_, i) => (
+                <button key={i} onClick={() => setSelectedDay(i + 1)} className={`flex-shrink-0 px-5 py-2 rounded-2xl text-sm font-bold border ${selectedDay === i + 1 ? `${THEME.accent} text-white` : `bg-white ${THEME.border}`}`}>
+                  Day {i + 1}<div className="text-[10px] font-normal opacity-70">{getDateShort(i + 1)}</div>
+                </button>
+              ))}
+            </div>
+            <div className="space-y-4">
+              {itinerary.filter(it => it.day === selectedDay).map((item) => {
+                const IconComponent = CATEGORIES[item.category || 'other'].icon;
+                return (
+                  <div key={item.id} className={`${THEME.card} p-4 rounded-3xl border ${THEME.border} shadow-sm`}>
+                    <div className="flex items-start">
+                      <div className={`w-14 text-xs font-bold mt-2.5 ${THEME.textMuted}`}>{item.time || "ANY"}</div>
+                      <div className="flex-1 flex items-start pt-1">
+                        <div className="bg-gray-100 p-2 rounded-xl mr-3 mt-0.5"><IconComponent className="w-4 h-4" /></div>
+                        <div className="flex-1">
+                            <a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(item.name)}`} target="_blank" rel="noopener noreferrer" className="font-bold text-sm hover:underline block">{item.name}</a>
+                            {item.notes && <p className="text-[10px] text-gray-400 mt-1 leading-tight">{item.notes}</p>}
+                        </div>
+                      </div>
+                      <button onClick={() => { setEditingItem(item); setIsModalOpen('edit-itinerary'); }} className="p-2 text-gray-300 mt-1"><Edit2 className="w-4 h-4" /></button>
+                    </div>
+                  </div>
+                );
+              })}
+              <button onClick={() => { setEditingItem(null); setIsModalOpen('edit-itinerary'); }} className={`w-full py-5 border-2 border-dashed ${THEME.border} rounded-3xl text-gray-400 text-sm font-bold`}>+ Add Schedule</button>
+            </div>
+          </div>
+        )}
+
+        {user && activeTab === 'overview' && (
+          <div className="space-y-6">
+            <div className={`${THEME.card} p-8 rounded-[2.5rem] border ${THEME.border} relative`}>
+              <button onClick={() => { setEditingItem(null); setIsModalOpen('edit-flight'); }} className="absolute top-6 right-6 p-2 rounded-full border border-gray-100"><Plus className="w-3.5 h-3.5 text-gray-400"/></button>
+              <div className="flex items-center gap-3 mb-8"><Plane className="w-5 h-5 rotate-45"/><h2 className="text-lg font-bold uppercase">Flights</h2></div>
+              <div className="space-y-12">
+                {flights.length > 0 ? flights.map(flight => (
+                  <div key={flight.id} className="relative flex flex-col items-center cursor-pointer" onClick={() => { setEditingItem(flight); setIsModalOpen('edit-flight'); }}>
+                    <div className="text-center mb-6">
+                      <div className="text-[11px] font-black text-gray-800 uppercase tracking-[0.2em]">{flight.airline} · {flight.no}</div>
+                      <div className="text-[10px] text-gray-400 font-bold mt-0.5">{flight.date}</div>
+                    </div>
+                    <div className="w-full flex justify-between items-center relative px-2">
+                      <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 border-t border-dashed border-gray-200 z-0"></div>
+                      <div className="z-10 bg-[#FCFAF5] pr-4 flex flex-col items-center text-center">
+                          <div className="text-3xl font-black text-gray-800 tracking-tighter">{flight.depCode}</div>
+                          <div className="text-[10px] text-gray-400 mt-1 font-bold">{flight.depTime}</div>
+                          <div className="text-[9px] text-gray-300 font-bold uppercase tracking-widest mt-0.5">{flight.depTerminal || "-"}</div>
+                      </div>
+                      <div className="z-10 bg-[#FCFAF5] px-2"><Plane className="w-4 h-4 rotate-90 opacity-20"/></div>
+                      <div className="z-10 bg-[#FCFAF5] pl-4 flex flex-col items-center text-center">
+                          <div className="text-3xl font-black text-gray-800 tracking-tighter">{flight.arrCode}</div>
+                          <div className="text-[10px] text-gray-400 mt-1 font-bold">{flight.arrTime}<span className="text-[#6B8E6B] ml-0.5">{getDayDiffText(flight.date, flight.arrDate)}</span></div>
+                          <div className="text-[9px] text-gray-300 font-bold uppercase tracking-widest mt-0.5">{flight.arrTerminal || "-"}</div>
+                      </div>
+                    </div>
+                  </div>
+                )) : (
+                  <div className="py-4 text-center opacity-30 text-[10px] font-bold uppercase tracking-widest">No Flights</div>
+                )}
+              </div>
+            </div>
+
+            <div className={`${THEME.card} p-8 rounded-[2.5rem] border ${THEME.border} relative`}>
+              <button onClick={async () => await addDoc(getCol('arrivalTips'), { tripId: currentTripId, text: "" })} className="absolute top-6 right-6 p-2 rounded-full border border-gray-100"><Plus className="w-3.5 h-3.5 text-gray-400"/></button>
+              <div className="flex items-center gap-3 mb-4"><MessageCircle className="w-5 h-5"/><h2 className="text-lg font-bold uppercase">Tips</h2></div>
+              <div className="space-y-3">
+                {arrivalTips.map(tip => (
+                  <div key={tip.id} className="flex items-center gap-3 p-3 bg-white rounded-xl border border-gray-50 group">
+                    <EditableInput 
+                      value={tip.text} 
+                      placeholder="New Tip"
+                      onSave={(newVal) => updateDoc(getDocRef('arrivalTips', tip.id), { text: newVal })} 
+                      className="flex-1 text-xs font-bold outline-none bg-transparent" 
+                    />
+                    <button onClick={() => deleteDoc(getDocRef('arrivalTips', tip.id))}><X className="w-3 h-3 text-gray-200 hover:text-red-400"/></button>
+                  </div>
+                ))}
+              </div>
+            </div>
+            
+            <div className={`${THEME.card} p-8 rounded-[2.5rem] border ${THEME.border} relative`}>
+              <button onClick={() => { setEditingItem(null); setIsModalOpen('add-acc'); }} className="absolute top-6 right-6 p-2 rounded-full border border-gray-100"><Plus className="w-3.5 h-3.5 text-gray-400"/></button>
+              <div className="flex items-center gap-3 mb-4"><Hotel className="w-5 h-5"/><h2 className="text-lg font-bold uppercase">Hotel</h2></div>
+              <div className="space-y-4">
+                {accommodations.map(acc => (
+                  <div key={acc.id} className="bg-white p-5 rounded-[1.5rem] border border-gray-50 relative">
+                    <div className="absolute top-4 right-4 flex gap-2">
+                        <button onClick={() => { setEditingItem(acc); setIsModalOpen('add-acc'); }} className="p-1 text-gray-200"><Edit2 className="w-3.5 h-3.5"/></button>
+                        <button onClick={() => deleteDoc(getDocRef('accommodations', acc.id))} className="p-1 text-red-100"><Trash2 className="w-3.5 h-3.5"/></button>
+                    </div>
+                    <div className="font-bold text-sm">{acc.name}</div>
+                    <p className="text-[10px] text-gray-400 mt-1">{acc.address}</p>
+                    <p className="text-[10px] text-gray-300 font-mono mt-2 uppercase">{acc.checkIn} — {acc.checkOut}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {user && activeTab === 'translation' && (
+          <div className="space-y-8">
+            <div className="bg-white rounded-[40px] border border-gray-100 p-8">
+              <div className="flex justify-between items-center mb-6">
+                <h2 className="text-2xl font-bold uppercase">AI Translation</h2>
+                <div className="bg-gray-100 rounded-full p-1 flex">
+                  <button onClick={() => setTargetLang('JAPANESE')} className={`px-6 py-2 rounded-full text-sm font-bold ${targetLang === 'JAPANESE' ? 'bg-[#2D3A27] text-white' : 'text-gray-400'}`}>JP</button>
+                  <button onClick={() => setTargetLang('ENGLISH')} className={`px-6 py-2 rounded-full text-sm font-bold ${targetLang === 'ENGLISH' ? 'bg-[#2D3A27] text-white' : 'text-gray-400'}`}>EN</button>
+                </div>
+              </div>
+              <textarea value={transInput} onChange={(e) => setTransInput(e.target.value)} placeholder="Type here..." className="w-full h-32 bg-gray-50 rounded-2xl p-6 text-lg border-none focus:ring-0 resize-none font-bold mb-6" />
+              <button onClick={handleTranslate} disabled={isTranslating} className="w-full bg-[#2D3A27] text-white py-5 rounded-2xl text-xl font-bold">{isTranslating ? 'Translating...' : 'Translate'}</button>
+            </div>
+            <div className="space-y-4">
+              <div className="flex items-center gap-2 mb-2"><Clock className="w-4 h-4 text-[#2D3A27]" /><h3 className="text-sm font-black text-[#2D3A27] uppercase tracking-widest">History</h3></div>
+              <div className="space-y-4">
+                {transHistory.map((item) => (
+                  <div key={item.id} className="bg-white rounded-3xl p-6 flex items-center justify-between border border-gray-50 shadow-sm transition-all hover:shadow-md">
+                    <div className="flex-1 mr-4">
+                      <p className="text-[10px] text-gray-400 font-bold mb-1 uppercase tracking-tighter opacity-70">{item.original}</p>
+                      <p className="text-lg font-bold text-[#2D3A27] leading-tight">{item.translated}</p>
+                    </div>
+                    <div className="flex gap-2 items-center">
+                      {isPlayingId === item.id ? (
+                        <button onClick={stopTTS} className="p-3 bg-[#6B8E6B]/10 text-[#6B8E6B] rounded-2xl ring-2 ring-[#6B8E6B]/20"><Pause size={20} fill="currentColor" /></button>
+                      ) : (
+                        <button onClick={() => playTTS(item.translated, item.lang, item.id)} className="p-3 text-gray-400 hover:text-[#6B8E6B] hover:bg-[#6B8E6B]/5 rounded-2xl"><Volume2 size={20} /></button>
+                      )}
+                      <button onClick={() => deleteDoc(getDocRef('translation_history', item.id))} className="p-3 text-gray-200 hover:text-red-400"><Trash2 size={16} /></button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {user && activeTab === 'calculator' && (
+          <div className={`${THEME.card} p-8 rounded-[2.5rem] border ${THEME.border}`}>
+            <div className="flex justify-between items-start mb-6">
+              <div>
+                <span className={`text-[10px] font-bold ${THEME.successText}`}>1 {settings.currency} ≈ {exchangeRates[settings.currency]} TWD</span>
+                <select value={settings.currency} onChange={e => setDoc(getDocRef('config', `settings_${currentTripId}`), { ...settings, currency: e.target.value })} className="block mt-1 bg-white border rounded px-1 py-0.5 text-xs font-bold outline-none">
+                  {Object.keys(exchangeRates).map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+              <div className="text-right"><p className="text-[10px] text-gray-300 uppercase font-bold">{operator || 'READY'}</p><p className={`text-4xl font-black ${THEME.successText}`}>{calcDisplay}</p></div>
+            </div>
+            <div className="flex justify-end items-end mb-10 flex-col">
+              <div className="flex gap-2 items-center"><p className="text-[10px] text-gray-300 uppercase font-bold">Conversion</p><span className="text-[10px] text-gray-300 font-bold">NT$</span></div>
+              <span className="text-4xl font-black text-[#2D3A27]">{(parseFloat(calcDisplay) * (exchangeRates[settings.currency] || 1)).toLocaleString(undefined, { maximumFractionDigits: 1 })}</span>
+            </div>
+            <div className="grid grid-cols-4 gap-3">
+              {['÷', 'X', '-', '+'].map(b => <button key={b} onClick={() => handleCalc(b)} className={`h-14 rounded-xl font-bold ${THEME.calcGray} border flex items-center justify-center`}>{b}</button>)}
+              {[7, 8, 9].map(n => <button key={n} onClick={() => handleCalc(n)} className="h-14 rounded-xl font-bold text-xl bg-white border border-[#F0F0F0]">{n}</button>)}
+              <button onClick={() => handleCalc('%')} className={`h-14 rounded-xl font-bold text-xl ${THEME.calcGray} border`}>%</button>
+              {[4, 5, 6].map(n => <button key={n} onClick={() => handleCalc(n)} className="h-14 rounded-xl font-bold text-xl bg-white border border-[#F0F0F0]">{n}</button>)}
+              <button onClick={() => handleCalc('c')} className="h-14 rounded-xl font-bold text-xl bg-[#8B0000] text-white uppercase">c</button>
+              {[1, 2, 3].map(n => <button key={n} onClick={() => handleCalc(n)} className="h-14 rounded-xl font-bold text-xl bg-white border border-[#F0F0F0]">{n}</button>)}
+              <button onClick={() => handleCalc('←')} className="h-14 rounded-xl font-bold text-xl bg-[#2D3A27] text-white">←</button>
+              <button onClick={() => handleCalc(0)} className="h-14 rounded-xl font-bold text-xl bg-white border border-[#F0F0F0]">0</button>
+              <button onClick={() => handleCalc('00')} className={`h-14 rounded-xl font-bold text-xl ${THEME.calcGray} border`}>00</button>
+              <button onClick={() => handleCalc('.')} className={`h-14 rounded-xl font-bold text-xl ${THEME.calcGray} border`}>.</button>
+              <button onClick={() => handleCalc('=')} className="h-14 rounded-xl font-bold text-xl bg-[#2D3A27] text-white">=</button>
+            </div>
+          </div>
+        )}
+
+        {user && activeTab === 'checklist' && (
+          <div className="space-y-6">
+            {/* Checklist Section */}
+            <div className={`${THEME.card} p-8 rounded-[2.5rem] border ${THEME.border} relative`}>
+              <button 
+                onClick={async () => await addDoc(getCol('checklist'), { tripId: currentTripId, text: "", done: false })}
+                className="absolute top-6 right-6 p-2 rounded-full border border-gray-100 hover:bg-gray-50 transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5 text-gray-400"/>
+              </button>
+              <div className="flex items-center gap-2 mb-6">
+                <ListChecks className="w-5 h-5 text-gray-400" />
+                <h2 className="text-lg font-bold uppercase">Checklist</h2>
+              </div>
+              <div className="space-y-3">
+                {checkItems.map(item => (
+                  <div key={item.id} className="flex items-center gap-3 p-2 bg-white rounded-xl border border-gray-50">
+                    <button onClick={() => updateDoc(getDocRef('checklist', item.id), { done: !item.done })} className={`w-5 h-5 rounded-md border flex items-center justify-center ${item.done ? 'bg-green-500 border-green-500 text-white' : 'border-gray-200'}`}>{item.done && <Check className="w-3 h-3"/>}</button>
+                    <EditableInput 
+                      value={item.text} 
+                      placeholder="New Item"
+                      onSave={(newVal) => updateDoc(getDocRef('checklist', item.id), { text: newVal })} 
+                      className={`flex-1 text-xs font-bold outline-none bg-transparent ${item.done ? 'line-through text-gray-300' : ''}`} 
+                    />
+                    <button onClick={() => deleteDoc(getDocRef('checklist', item.id))}><X className="w-4 h-4 text-gray-200"/></button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Notes Section */}
+            <div className={`${THEME.card} p-8 rounded-[2.5rem] border ${THEME.border} relative`}>
+              <button 
+                onClick={async () => await addDoc(getCol('notes'), { tripId: currentTripId, title: "", content: "" })}
+                className="absolute top-6 right-6 p-2 rounded-full border border-gray-100 hover:bg-gray-50 transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5 text-gray-400"/>
+              </button>
+              <div className="flex items-center gap-2 mb-4">
+                <FileText className="w-5 h-5 text-gray-400" />
+                <h2 className="text-lg font-bold uppercase">Notes</h2>
+              </div>
+              <div className="space-y-4">
+                {notes.map(note => (
+                    <div key={note.id} className="p-4 bg-white rounded-2xl border border-gray-50 group">
+                        <div className="flex justify-between items-center mb-2">
+                            <EditableInput 
+                              value={note.title} 
+                              placeholder="Note Title"
+                              onSave={(newVal) => updateDoc(getDocRef('notes', note.id), { title: newVal })} 
+                              className="font-bold text-xs outline-none flex-1 bg-transparent" 
+                            />
+                            <button onClick={() => deleteDoc(getDocRef('notes', note.id))}><X className="w-3 h-3 text-gray-200"/></button>
+                        </div>
+                        <textarea 
+                          defaultValue={note.content} 
+                          onBlur={(e) => updateDoc(getDocRef('notes', note.id), { content: e.target.value })}
+                          placeholder="Write something..."
+                          className="w-full bg-transparent text-[11px] outline-none h-20 resize-none" 
+                        />
+                    </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* --- Modals --- */}
+      {isModalOpen === 'edit-flight' && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-end">
+          <form onSubmit={async (e) => { 
+            e.preventDefault(); 
+            const f = new FormData(e.target);
+            const d = { 
+              tripId: currentTripId, airline: f.get('a'), no: f.get('n'), date: f.get('d'), 
+              depCode: f.get('dc'), arrCode: f.get('ac'), depTime: f.get('dt'), arrTime: f.get('at'),
+              depTerminal: f.get('dtm'), arrTerminal: f.get('atm'), arrDate: f.get('ad'),
+              createdAt: editingItem?.createdAt || Date.now()
+            };
+            if (editingItem) await updateDoc(getDocRef('flights', editingItem.id), d);
+            else await addDoc(getCol('flights'), d);
+            setIsModalOpen(null);
+          }} className="bg-white w-full rounded-t-[2rem] p-8 pb-12 max-h-[90vh] overflow-y-auto relative">
+            <button type="button" onClick={() => setIsModalOpen(null)} className="absolute top-8 right-8 p-2 bg-gray-50 rounded-full text-gray-400 hover:text-gray-600"><X size={20} /></button>
+            <h2 className="text-xl font-bold mb-6 uppercase text-[#2D3A27]">Flight Details</h2>
+            {!editingItem && (
+                <div className="mb-6 p-4 bg-gray-50 rounded-2xl border border-dashed border-gray-200">
+                   <p className="text-[10px] font-bold text-gray-400 mb-2 uppercase">AI Auto-Fetch</p>
+                   <div className="flex gap-2">
+                       <input id="quick-fno" placeholder="JL812" className="flex-1 bg-white p-3 rounded-xl text-xs font-bold border border-gray-100 uppercase" />
+                       <input id="quick-date" type="date" className="flex-1 bg-white p-3 rounded-xl text-xs font-bold border border-gray-100" />
+                       <button type="button" onClick={() => fetchFlightInfo(document.getElementById('quick-fno').value, document.getElementById('quick-date').value)} className="bg-[#2D3A27] text-white px-4 rounded-xl text-[10px] font-bold">FETCH</button>
+                   </div>
+                </div>
+            )}
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Airline</label><input name="a" defaultValue={editingItem?.airline} required placeholder="Airline" className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none" /></div>
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Flight No</label><input name="n" defaultValue={editingItem?.no} required placeholder="No" className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none uppercase" /></div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Dep Code</label><input name="dc" defaultValue={editingItem?.depCode} required placeholder="TPE" className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none uppercase" /></div>
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Arr Code</label><input name="ac" defaultValue={editingItem?.arrCode} required placeholder="LHR" className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none uppercase" /></div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Dep Date</label><input name="d" type="date" defaultValue={editingItem?.date} required className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none" /></div>
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Arr Date</label><input name="ad" type="date" defaultValue={editingItem?.arrDate || editingItem?.date} required className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none" /></div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Dep Time</label><input name="dt" defaultValue={editingItem?.depTime} placeholder="HH:mm" className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none" /></div>
+                  <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Arr Time</label><input name="at" defaultValue={editingItem?.arrTime} placeholder="HH:mm" className="w-full bg-gray-50 rounded-xl p-4 text-xs font-bold outline-none" /></div>
+              </div>
+              <div className="flex gap-2 pt-2">
+                <button type="submit" className="flex-1 bg-[#2D3A27] text-white py-5 rounded-2xl font-bold uppercase">Save Flight</button>
+                {editingItem && <button type="button" onClick={() => { deleteDoc(getDocRef('flights', editingItem.id)); setIsModalOpen(null); }} className="px-6 bg-red-50 text-red-500 rounded-2xl"><Trash2/></button>}
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {isModalOpen === 'trip-settings' && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-end">
+          <form onSubmit={async (e) => { e.preventDefault(); const f = new FormData(e.target); await setDoc(getDocRef('config', `settings_${currentTripId}`), { ...settings, location: f.get('loc'), startDate: f.get('start'), endDate: f.get('end') }); setIsModalOpen(null); 
+          }} className="bg-white w-full rounded-t-[2rem] p-8 pb-12 relative max-h-[95vh] overflow-y-auto">
+            <button type="button" onClick={() => setIsModalOpen(null)} className="absolute top-8 right-8 p-2 bg-gray-50 rounded-full text-gray-400 hover:text-gray-600"><X size={20} /></button>
+            <h2 className="text-xl font-bold mb-6 uppercase text-[#2D3A27]">Trip Settings</h2>
+            
+            <div className="space-y-6">
+              {/* Basic Settings Section */}
+              <div className="space-y-4">
+                <input name="loc" placeholder="Location (e.g. 🇨🇦Canada)" defaultValue={settings.location} className="w-full bg-gray-50 rounded-xl p-4 outline-none font-bold" />
+                <div className="grid grid-cols-2 gap-2">
+                  <input name="start" type="date" defaultValue={settings.startDate} className="bg-gray-50 rounded-xl p-4 outline-none font-bold" />
+                  <input name="end" type="date" defaultValue={settings.endDate} className="bg-gray-50 rounded-xl p-4 outline-none font-bold" />
+                </div>
+                <button type="submit" className="w-full bg-[#2D3A27] text-white py-4 rounded-xl font-bold uppercase">Save Basic Info</button>
+              </div>
+
+              <div className="border-t border-[#E5E0D3] my-6"></div>
+
+              {/* Data Management Section */}
+              <div className="space-y-4">
+                <div className="flex items-center gap-2 mb-2">
+                  <ShieldCheck className="w-4 h-4 text-[#2D3A27]"/>
+                  <h3 className="text-xs font-black uppercase tracking-widest text-[#2D3A27]">Data Management</h3>
+                </div>
+                <p className="text-[10px] text-gray-400 font-bold leading-relaxed uppercase tracking-widest">備份目前 TRIP ID 的所有行程、清單與設定。建議在旅程結束後導出存檔以確保安全。</p>
+                <div className="grid grid-cols-2 gap-3">
+                  <button 
+                    type="button"
+                    onClick={exportBackup} 
+                    disabled={isBackingUp}
+                    className="flex flex-col items-center justify-center gap-3 p-6 bg-gray-50 border border-gray-100 rounded-3xl hover:bg-gray-100 transition-colors"
+                  >
+                    {isBackingUp ? <Loader2 className="animate-spin w-5 h-5 text-gray-400" /> : <Download className="w-5 h-5 text-gray-600"/>}
+                    <span className="text-[10px] font-black uppercase text-gray-600">Export JSON</span>
+                  </button>
+                  <button 
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()} 
+                    className="flex flex-col items-center justify-center gap-3 p-6 bg-gray-50 border border-gray-100 rounded-3xl hover:bg-gray-100 transition-colors"
+                  >
+                    <Upload className="w-5 h-5 text-gray-600"/>
+                    <span className="text-[10px] font-black uppercase text-gray-600">Import File</span>
+                  </button>
+                </div>
+                <input 
+                  type="file" 
+                  ref={fileInputRef} 
+                  onChange={importBackup} 
+                  className="hidden" 
+                  accept=".json"
+                />
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {isModalOpen === 'switch-trip' && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-center justify-center p-6">
+          <div className="bg-white w-full max-w-sm rounded-[2.5rem] p-8 shadow-2xl relative">
+            <button onClick={() => setIsModalOpen(null)} className="absolute top-6 right-6 text-gray-300"><X size={20}/></button>
+            <h2 className="text-xl font-bold mb-4 uppercase text-[#2D3A27]">Switch ID</h2>
+            <input id="new-id" defaultValue={currentTripId} className="w-full bg-gray-50 rounded-2xl p-4 mb-6 outline-none font-bold border border-gray-100" />
+            <div className="space-y-2 mb-6 max-h-40 overflow-y-auto">
+              {tripHistory.map(id => (
+                <div key={id} className="flex items-center justify-between p-3 rounded-xl border border-gray-50 bg-gray-50/50">
+                  <button onClick={() => switchTrip(id)} className="flex-1 text-left font-bold text-xs truncate">{id}</button>
+                  {id !== currentTripId && <button onClick={() => removeHistory(id)}><X size={12} className="text-gray-300"/></button>}
+                </div>
+              ))}
+            </div>
+            <button onClick={() => switchTrip(document.getElementById('new-id').value)} className="w-full bg-[#2D3A27] text-white py-4 rounded-xl font-bold uppercase">Confirm</button>
+          </div>
+        </div>
+      )}
+
+      {isModalOpen === 'edit-itinerary' && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-end">
+          <form onSubmit={async (e) => { e.preventDefault(); const f = new FormData(e.target); const d = { tripId: currentTripId, name: f.get('n'), time: f.get('t'), day: selectedDay, category: f.get('c'), notes: f.get('notes'), order: editingItem?.order ?? itinerary.length };
+            if (editingItem) await updateDoc(getDocRef('itinerary', editingItem.id), d);
+            else await addDoc(getCol('itinerary'), d);
+            setIsModalOpen(null);
+          }} className="bg-white w-full rounded-t-[2rem] p-8 pb-12 relative max-h-[90vh] overflow-y-auto">
+            <button type="button" onClick={() => setIsModalOpen(null)} className="absolute top-8 right-8 p-2 bg-gray-50 rounded-full text-gray-400 hover:text-gray-600"><X size={20} /></button>
+            <h2 className="text-xl font-bold mb-6 uppercase text-[#2D3A27]">Edit Schedule</h2>
+            <div className="space-y-4">
+              <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Location Name</label><input name="n" defaultValue={editingItem?.name} required placeholder="e.g. Tokyo Tower" className="w-full bg-gray-50 rounded-2xl p-4 outline-none font-bold" /></div>
+              <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Time</label><input name="t" defaultValue={editingItem?.time} placeholder="HH:mm" className="w-full bg-gray-50 rounded-2xl p-4 outline-none font-bold" /></div>
+              <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Category</label><select name="c" defaultValue={editingItem?.category || 'other'} className="w-full bg-gray-50 rounded-2xl p-4 outline-none font-bold">
+                {Object.entries(CATEGORIES).map(([k,v]) => <option key={k} value={k}>{v.label}</option>)}
+              </select></div>
+              <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Notes</label><textarea name="notes" defaultValue={editingItem?.notes} placeholder="Details (Chi/Eng OK)" className="w-full bg-gray-50 rounded-2xl p-4 outline-none font-bold h-24 resize-none" /></div>
+              <div className="flex gap-2 pt-2">
+                <button type="submit" className="flex-1 bg-[#2D3A27] text-white py-4 rounded-xl font-bold uppercase">Save</button>
+                {editingItem && <button type="button" onClick={() => { deleteDoc(getDocRef('itinerary', editingItem.id)); setIsModalOpen(null); }} className="px-6 bg-red-50 text-red-500 rounded-xl"><Trash2/></button>}
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {isModalOpen === 'add-acc' && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-end">
+          <form onSubmit={async (e) => { e.preventDefault(); const f = new FormData(e.target); const d = { tripId: currentTripId, name: f.get('n'), address: f.get('a'), checkIn: f.get('ci'), checkOut: f.get('co') };
+            if (editingItem) await updateDoc(getDocRef('accommodations', editingItem.id), d);
+            else await addDoc(getCol('accommodations'), d);
+            setIsModalOpen(null);
+          }} className="bg-white w-full rounded-t-[2rem] p-8 pb-12 relative">
+            <button type="button" onClick={() => setIsModalOpen(null)} className="absolute top-8 right-8 p-2 bg-gray-50 rounded-full text-gray-400 hover:text-gray-600"><X size={20} /></button>
+            <h2 className="text-xl font-bold mb-6 uppercase text-[#2D3A27]">Hotel Data</h2>
+            <div className="space-y-4">
+              <input name="n" defaultValue={editingItem?.name} required placeholder="Hotel Name" className="w-full bg-gray-50 rounded-2xl p-4 outline-none font-bold" />
+              <input name="a" defaultValue={editingItem?.address} placeholder="Address" className="w-full bg-gray-50 rounded-2xl p-4 outline-none font-bold" />
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Check-in</label><input name="ci" type="date" defaultValue={editingItem?.checkIn} className="w-full bg-gray-50 rounded-xl p-4 outline-none font-bold" /></div>
+                <div className="space-y-1"><label className="text-[10px] font-bold text-gray-400 ml-1 uppercase">Check-out</label><input name="co" type="date" defaultValue={editingItem?.checkOut} className="w-full bg-gray-50 rounded-xl p-4 outline-none font-bold" /></div>
+              </div>
+              <button type="submit" className="w-full bg-[#2D3A27] text-white py-4 rounded-xl font-bold uppercase">Save</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      <nav className={`fixed bottom-0 left-0 right-0 ${THEME.bg} border-t ${THEME.border} px-4 py-3 flex justify-between items-center z-50`}>
+        {[
+          { id: 'itinerary', name: 'Itinerary', icon: MapPin },
+          { id: 'overview', name: 'Overview', icon: Info },
+          { id: 'translation', name: 'Translate', icon: Languages },
+          { id: 'checklist', name: 'List', icon: ListChecks },
+          { id: 'calculator', name: 'Wallet', icon: Wallet }
+        ].map((mod) => (
+          <button key={mod.id} onClick={() => setActiveTab(mod.id)} className={`flex flex-col items-center transition-all ${activeTab === mod.id ? THEME.primaryText : 'text-gray-400 opacity-40'}`}>
+            <mod.icon className="w-[18px] h-[18px]" /><span className="text-[7px] mt-1.5 font-bold uppercase">{mod.name}</span>
+          </button>
+        ))}
+      </nav>
+    </div>
+  );
+};
+export default App;
